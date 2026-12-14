@@ -1,0 +1,110 @@
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local gui = Instance.new("ScreenGui")
+gui.Name = "DevelopmentGui"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(320, 175)
+main.Position = UDim2.new(0.5, -160, 0.5, -87)
+main.BackgroundColor3 = Color3.fromRGB(17, 20, 31)
+main.BorderSizePixel = 0
+main.Parent = gui
+
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 16)
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(65, 130, 255)
+stroke.Thickness = 1.5
+stroke.Transparency = 0.15
+stroke.Parent = main
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 0, 35)
+title.Position = UDim2.fromOffset(20, 22)
+title.BackgroundTransparency = 1
+title.Text = "Script on Development"
+title.TextColor3 = Color3.fromRGB(235, 240, 255)
+title.TextSize = 19
+title.Font = Enum.Font.GothamBold
+title.Parent = main
+
+local subtitle = Instance.new("TextLabel")
+subtitle.Size = UDim2.new(1, -30, 0, 30)
+subtitle.Position = UDim2.fromOffset(15, 63)
+subtitle.BackgroundTransparency = 1
+subtitle.Text = "This script is currently being updated."
+subtitle.TextColor3 = Color3.fromRGB(145, 155, 180)
+subtitle.TextSize = 12
+subtitle.Font = Enum.Font.Gotham
+subtitle.Parent = main
+
+local ok = Instance.new("TextButton")
+ok.Size = UDim2.new(1, -40, 0, 42)
+ok.Position = UDim2.fromOffset(20, 112)
+ok.BackgroundColor3 = Color3.fromRGB(55, 115, 245)
+ok.Text = "OK"
+ok.TextColor3 = Color3.new(1, 1, 1)
+ok.TextSize = 15
+ok.Font = Enum.Font.GothamBold
+ok.AutoButtonColor = true
+ok.Parent = main
+
+Instance.new("UICorner", ok).CornerRadius = UDim.new(0, 10)
+
+local close = Instance.new("TextButton")
+close.Size = UDim2.fromOffset(28, 28)
+close.Position = UDim2.new(1, -37, 0, 10)
+close.BackgroundTransparency = 1
+close.Text = "×"
+close.TextColor3 = Color3.fromRGB(150, 160, 180)
+close.TextSize = 23
+close.Font = Enum.Font.GothamBold
+close.Parent = main
+
+local function closeGui()
+    local tween = TweenService:Create(
+        main,
+        TweenInfo.new(0.2),
+        {BackgroundTransparency = 1, Size = UDim2.fromOffset(280, 150)}
+    )
+    tween:Play()
+    tween.Completed:Wait()
+    gui:Destroy()
+end
+
+ok.MouseButton1Click:Connect(closeGui)
+close.MouseButton1Click:Connect(closeGui)
+
+main.Size = UDim2.fromOffset(280, 150)
+TweenService:Create(
+    main,
+    TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+    {Size = UDim2.fromOffset(320, 175)}
+):Play()
+local loadOld = Instance.new("TextButton")
+loadOld.Size = UDim2.new(1, -40, 0, 38)
+loadOld.Position = UDim2.fromOffset(20, 112)
+loadOld.BackgroundColor3 = Color3.fromRGB(35, 43, 62)
+loadOld.Text = "Load Old Script"
+loadOld.TextColor3 = Color3.fromRGB(180, 205, 255)
+loadOld.TextSize = 14
+loadOld.Font = Enum.Font.GothamBold
+loadOld.Parent = main
+
+Instance.new("UICorner", loadOld).CornerRadius = UDim.new(0, 10)
+
+loadOld.MouseButton1Click:Connect(function()
+    -- Здесь подключи код старой версии
+
+end)
+
+ok.Position = UDim2.fromOffset(20, 158)
+ok.Size = UDim2.new(1, -40, 0, 38)
+
+main.Size = UDim2.fromOffset(320, 220)
+main.Position = UDim2.new(0.5, -160, 0.5, -110)
