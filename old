@@ -1,5 +1,5 @@
 --[[
-    KILL MENU — v39 (Revert Predict + GunKill Notify)
+    KILL MENU — v39 (Revert Predict + WallCheck on Predict + GunKill Notify + WindUI + CustomShotMusic)
     Predict mode: Revert (simulation-based physics + blockcast collision)
     Kill detect: GunKill RemoteEvent.OnClientEvent
 ]]
@@ -9,10 +9,48 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService        = game:GetService("RunService")
 local HttpService       = game:GetService("HttpService")
 local TweenService      = game:GetService("TweenService")
+local SoundService      = game:GetService("SoundService")
 local Stats             = game:GetService("Stats")
 local Workspace         = game:GetService("Workspace")
+local StarterGui        = game:GetService("StarterGui")
 local LocalPlayer       = Players.LocalPlayer
 local LP                = LocalPlayer
+
+local GENV = (typeof(getgenv) == "function" and getgenv()) or _G
+
+-- ============================================================
+-- WIND UI (с безопасным fallback)
+-- ============================================================
+local WindUI = nil
+pcall(function()
+    WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+end)
+
+local function showNotification(titleStr, contentStr, durationSec)
+    titleStr = tostring(titleStr or "Kill Menu")
+    contentStr = tostring(contentStr or "")
+    durationSec = tonumber(durationSec) or 2.5
+
+    if WindUI and typeof(WindUI.Notify) == "function" then
+        local ok = pcall(function()
+            WindUI:Notify({
+                Title = titleStr,
+                Content = contentStr,
+                Duration = durationSec,
+                Icon = "crosshair",
+            })
+        end)
+        if ok then return end
+    end
+
+    pcall(function()
+        StarterGui:SetCore("SendNotification", {
+            Title = titleStr,
+            Text = contentStr,
+            Duration = durationSec,
+        })
+    end)
+end
 
 -- ============================================================
 -- TOKENIZE
@@ -47,10 +85,218 @@ local STR_RIGHTARM     = tokenize("UmlnaHQgQXJt")                        -- Righ
 -- КОНФИГ
 -- ============================================================
 local CONFIG = {
-    BurstCount        = 1,
-    MaxShotsPerSec    = 30,
-    NoEquipShoot      = true,
+    BurstCount          = 1,
+    MaxShotsPerSec      = 30,
+    NoEquipShoot        = true,
+    EquipUnequipCooldown= 0.5,
+    WallCheckNotifyCd   = 1.2,
+    ShotSoundVolume     = 0.85,
 }
+
+-- ============================================================
+-- 10 ЗВУКОВЫХ ПРЕСЕТОВ + getgenv().CustomShotMusic
+-- ============================================================
+local SHOT_SOUND_PRESETS = {
+    {
+        name = "neverlose_1",
+        soundId = "rbxassetid://9119713951",
+        pitch = 1.18,
+        volume = 0.90,
+        wave = "sine_click",
+        baseFreq = 1320,
+    },
+    {
+        name = "neverlose_2",
+        soundId = "rbxassetid://9119713951",
+        pitch = 1.32,
+        volume = 0.85,
+        wave = "glass_ping",
+        baseFreq = 1760,
+    },
+    {
+        name = "mcbow_1",
+        soundId = "rbxassetid://166195545",
+        pitch = 1.00,
+        volume = 0.95,
+        wave = "bow_twang",
+        baseFreq = 440,
+    },
+    {
+        name = "mcbow_2",
+        soundId = "rbxassetid://166195545",
+        pitch = 1.12,
+        volume = 0.90,
+        wave = "bow_snap",
+        baseFreq = 587,
+    },
+    {
+        name = "skeet_1",
+        soundId = "rbxassetid://5852470908",
+        pitch = 1.05,
+        volume = 0.90,
+        wave = "skeet_tick",
+        baseFreq = 1480,
+    },
+    {
+        name = "skeet_2",
+        soundId = "rbxassetid://5852470908",
+        pitch = 0.94,
+        volume = 0.88,
+        wave = "skeet_thump",
+        baseFreq = 980,
+    },
+    {
+        name = "break_1",
+        soundId = "rbxassetid://535716488",
+        pitch = 1.00,
+        volume = 0.95,
+        wave = "shatter_crisp",
+        baseFreq = 820,
+    },
+    {
+        name = "break_2",
+        soundId = "rbxassetid://535716488",
+        pitch = 0.85,
+        volume = 0.92,
+        wave = "shatter_low",
+        baseFreq = 520,
+    },
+    {
+        name = "primordial_sparkle_1",
+        soundId = "rbxassetid://7149516994",
+        pitch = 1.24,
+        volume = 0.88,
+        wave = "sparkle_chime",
+        baseFreq = 2093,
+    },
+    {
+        name = "primordial_sparkle_2",
+        soundId = "rbxassetid://7149516994",
+        pitch = 1.42,
+        volume = 0.82,
+        wave = "sparkle_shimmer",
+        baseFreq = 2637,
+    },
+}
+
+local function normalizeAssetId(val)
+    if typeof(val) == "Instance" and val:IsA("Sound") then
+        return val.SoundId, val.PlaybackSpeed, val.Volume
+    end
+    if type(val) == "table" then
+        local raw = val.SoundId or val.soundId or val.Id or val.id or val.AssetId or val.Url or val.File or val.Path
+        if type(raw) == "number" then
+            return "rbxassetid://" .. tostring(raw), tonumber(val.Pitch or val.PlaybackSpeed) or 1, tonumber(val.Volume) or CONFIG.ShotSoundVolume
+        elseif type(raw) == "string" and raw ~= "" then
+            if raw:match("^%d+$") then
+                raw = "rbxassetid://" .. raw
+            elseif not raw:match("^rbxassetid://") and not raw:match("^rbxasset://") and not raw:match("^http") then
+                if typeof(getcustomasset) == "function" then
+                    local okAsset, customUri = pcall(getcustomasset, raw)
+                    if okAsset and type(customUri) == "string" and customUri ~= "" then
+                        raw = customUri
+                    end
+                end
+            end
+            return raw, tonumber(val.Pitch or val.PlaybackSpeed) or 1, tonumber(val.Volume) or CONFIG.ShotSoundVolume
+        end
+        return nil
+    end
+    if type(val) == "number" then
+        return "rbxassetid://" .. tostring(val), 1, CONFIG.ShotSoundVolume
+    end
+    if type(val) == "string" and val ~= "" then
+        if val:match("^%d+$") then
+            return "rbxassetid://" .. val, 1, CONFIG.ShotSoundVolume
+        end
+        if not val:match("^rbxassetid://") and not val:match("^rbxasset://") and not val:match("^http") then
+            if typeof(getcustomasset) == "function" then
+                local okAsset, customUri = pcall(getcustomasset, val)
+                if okAsset and type(customUri) == "string" and customUri ~= "" then
+                    val = customUri
+                end
+            end
+        end
+        return val, 1, CONFIG.ShotSoundVolume
+    end
+    return nil
+end
+
+local function resolveShotSoundConfig()
+    local custom = GENV.CustomShotMusic
+    if custom ~= nil then
+        if typeof(custom) == "Instance" and custom:IsA("Sound") then
+            return {
+                mode = "genv_sound_instance",
+                sourceSound = custom,
+                pitch = custom.PlaybackSpeed > 0 and custom.PlaybackSpeed or 1,
+                volume = custom.Volume > 0 and custom.Volume or CONFIG.ShotSoundVolume,
+            }
+        end
+        local idStr, pitchNum, volNum = normalizeAssetId(custom)
+        if idStr then
+            return {
+                mode = "genv_asset",
+                soundId = idStr,
+                pitch = pitchNum or 1,
+                volume = volNum or CONFIG.ShotSoundVolume,
+            }
+        end
+    end
+
+    local presetIndex = tonumber(GENV.ShotPresetIndex)
+    if presetIndex then
+        presetIndex = math.clamp(math.floor(presetIndex), 1, #SHOT_SOUND_PRESETS)
+    else
+        presetIndex = math.random(1, #SHOT_SOUND_PRESETS)
+    end
+    local preset = SHOT_SOUND_PRESETS[presetIndex]
+    return {
+        mode = "preset_" .. preset.name,
+        soundId = preset.soundId,
+        pitch = preset.pitch,
+        volume = preset.volume * CONFIG.ShotSoundVolume,
+        preset = preset,
+    }
+end
+
+local lastReportedCustomMusic = nil
+local function playShotSound()
+    local cfg = resolveShotSoundConfig()
+    if not cfg then return end
+
+    if GENV.CustomShotMusic ~= nil and tostring(GENV.CustomShotMusic) ~= tostring(lastReportedCustomMusic) then
+        lastReportedCustomMusic = GENV.CustomShotMusic
+        showNotification("CustomShotMusic", "Используется звук из getgenv().CustomShotMusic", 2)
+    end
+
+    if cfg.mode == "genv_sound_instance" and cfg.sourceSound and cfg.sourceSound.Parent then
+        pcall(function()
+            local clone = cfg.sourceSound:Clone()
+            clone.Parent = SoundService
+            clone:Play()
+            task.delay(math.clamp((clone.TimeLength > 0 and clone.TimeLength or 3) + 0.25, 0.5, 10), function()
+                pcall(function() clone:Destroy() end)
+            end)
+        end)
+        return
+    end
+
+    if cfg.soundId then
+        pcall(function()
+            local s = Instance.new("Sound")
+            s.Name = "AryslanShotSound_" .. cfg.mode
+            s.SoundId = cfg.soundId
+            s.PlaybackSpeed = cfg.pitch or 1
+            s.Volume = math.clamp(cfg.volume or CONFIG.ShotSoundVolume, 0, 2)
+            s.Parent = SoundService
+            s:Play()
+            task.delay(4, function()
+                pcall(function() s:Destroy() end)
+            end)
+        end)
+    end
+end
 
 -- ============================================================
 -- FIREBASE
@@ -93,6 +339,7 @@ pcall(function()
 end)
 
 local function getRole(plr)
+    if not plr then return nil end
     local char = plr.Character
     if char then
         local r = char:GetAttribute("Role") or char:GetAttribute("role")
@@ -107,59 +354,36 @@ local function getMurderer()
             local pd = CurrentRoundClient.PlayerData
             if not pd or not next(pd) then return nil end
             for name, data in pairs(pd) do
-                if data and data.Role == STR_MURDERER then return Players:FindFirstChild(name) end
+                if data and data.Role == STR_MURDERER then
+                    return Players:FindFirstChild(name)
+                end
             end
             return nil
         end)
         if ok and m then return m end
     end
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LP and getRole(p) == STR_MURDERER then return p end
+        if p ~= LP and getRole(p) == STR_MURDERER then
+            return p
+        end
     end
     return nil
 end
 
 local currentMurderer, lastMurdererCheck = nil, 0
 RunService.Heartbeat:Connect(function()
-    if tick() - lastMurdererCheck > 0.2 then
+    local now = os.clock()
+    if now - lastMurdererCheck > 0.2 then
         currentMurderer = getMurderer()
-        lastMurdererCheck = tick()
+        lastMurdererCheck = now
     end
 end)
 
 -- ============================================================
--- УВЕДОМЛЕНИЯ (нужны ДО hook GunKill)
--- ============================================================
-local notifGui = Instance.new("ScreenGui", LP:WaitForChild("PlayerGui"))
-notifGui.Name, notifGui.ResetOnSpawn, notifGui.IgnoreGuiInset, notifGui.DisplayOrder =
-    "KillNotifGui", false, true, 1000
-
-local function showNotification(textStr, color)
-    local notif = Instance.new("Frame", notifGui)
-    notif.Size, notif.Position = UDim2.new(0, 220, 0, 44), UDim2.new(0.5, -110, 0, -60)
-    notif.BackgroundColor3, notif.BackgroundTransparency = Color3.fromRGB(20, 20, 20), 0.2
-    Instance.new("UICorner", notif).CornerRadius = UDim.new(0, 10)
-    local s = Instance.new("UIStroke", notif); s.Color, s.Thickness = color, 1.5
-    local text = Instance.new("TextLabel", notif)
-    text.Size, text.Position, text.BackgroundTransparency = UDim2.new(1, -20, 1, 0), UDim.new(0, 10), 1
-    text.Position = UDim2.new(0, 10, 0, 0)
-    text.Text, text.TextColor3, text.TextXAlignment = textStr, Color3.fromRGB(255, 255, 255), Enum.TextXAlignment.Center
-    text.Font, text.TextSize, text.TextWrapped = Enum.Font.GothamBold, 11, true
-    notif:TweenPosition(UDim2.new(0.5, -110, 0, 15), Enum.EasingDirection.Out, Enum.EasingStyle.Quad, 0.4, true)
-    task.delay(2.5, function()
-        if notif and notif.Parent then
-            notif:TweenPosition(UDim2.new(0.5, -110, 0, -60), Enum.EasingDirection.In, Enum.EasingStyle.Quad, 0.3, true)
-            task.wait(0.3); notif:Destroy()
-        end
-    end)
-end
-
--- ============================================================
--- GUNKILL HOOK  (kill detection через OnClientEvent)
+-- GUNKILL HOOK (kill detection через OnClientEvent + WindUI Notify)
 -- ============================================================
 local gunKillRemote, gunKillConn = nil, nil
 
--- пытаемся вытащить игрока-жертву из аргументов события
 local function extractVictim(args)
     for _, arg in ipairs(args) do
         if typeof(arg) == "Instance" then
@@ -178,7 +402,10 @@ end
 
 local function hookGunKill(remote)
     if gunKillRemote == remote and gunKillConn and gunKillConn.Connected then return end
-    if gunKillConn then pcall(function() gunKillConn:Disconnect() end) end
+    if gunKillConn then
+        pcall(function() gunKillConn:Disconnect() end)
+        gunKillConn = nil
+    end
     gunKillRemote = remote
     gunKillConn = remote.OnClientEvent:Connect(function(...)
         pendingKills += 1
@@ -198,39 +425,36 @@ local function hookGunKill(remote)
         end
 
         showNotification(
-            isM and ("MURDERER KILLED: " .. displayName)
-                or ("Killed target " .. displayName),
-            isM and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(60, 200, 90)
+            isM and "MURDERER KILLED" or "Target Killed",
+            isM and ("Убит мёрдер: " .. displayName) or ("Убита цель: " .. displayName),
+            3
         )
     end)
 end
 
--- ищем remote: сначала в нашей пушке (если она есть в backpack/character),
--- затем в ReplicatedStorage (GunKill приоритет, потом Kill)
 local function findGunKillRemote()
     local myChar = LP.Character
     local gun = (myChar and myChar:FindFirstChild(STR_GUN))
              or (LP.Backpack and LP.Backpack:FindFirstChild(STR_GUN))
     if gun then
         for _, d in ipairs(gun:GetDescendants()) do
-            if d:IsA("RemoteEvent") then
-                local n = d.Name:lower()
-                if n:find(STR_GUNKILL:lower()) then return d end
+            if d:IsA("RemoteEvent") and d.Name:lower():find(STR_GUNKILL:lower(), 1, true) then
+                return d
             end
         end
         for _, d in ipairs(gun:GetDescendants()) do
-            if d:IsA("RemoteEvent") and d.Name:lower():find(STR_KILL:lower()) then
+            if d:IsA("RemoteEvent") and d.Name:lower():find(STR_KILL:lower(), 1, true) then
                 return d
             end
         end
     end
     for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_GUNKILL:lower()) then
+        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_GUNKILL:lower(), 1, true) then
             return d
         end
     end
     for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
-        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_KILL:lower()) then
+        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_KILL:lower(), 1, true) then
             return d
         end
     end
@@ -246,13 +470,13 @@ task.spawn(function()
 end)
 
 -- ============================================================
--- REVERT PREDICT
+-- REVERT PREDICT + WALLCHECK ON PREDICT
 -- ============================================================
 local RevertConfig = {
     RevertSettings_PrioritizeYourPing = true,
     RevertSettings_PredictJump = true,
     RevertSettings_PredictLag = true,
-    PredictionWallCheck = false,
+    PredictionWallCheck = true,
 
     RevertSettings_MaxSimulationTime = 60,
     RevertSettings_Ping = 90,
@@ -266,7 +490,7 @@ local function getColliders(parts, character, localCharacter, probes)
     local result, hasTruss = {}, nil
     for _, part in ipairs(parts) do
         if part == probes[1] or part == probes[2] or part == probes[3] then continue end
-        if part:IsDescendantOf(character) then continue end
+        if character and part:IsDescendantOf(character) then continue end
         if localCharacter and part:IsDescendantOf(localCharacter) then continue end
         if not part.CanCollide then continue end
         result[#result + 1] = part
@@ -288,7 +512,8 @@ local function getGroundHeight(parts, position, rotation, thinSize)
         if isFlatBlock(part) then
             local height = part.Position.Y + part.Size.Y / 2
             if height < position.Y - 1 and (not highest or highest < height) then
-                highest = height; continue
+                highest = height
+                continue
             end
         end
         local params = RaycastParams.new()
@@ -309,7 +534,8 @@ local function getCeilingHeight(parts, position, rotation, thinSize)
         if isFlatBlock(part) then
             local height = part.Position.Y - part.Size.Y / 2
             if position.Y + 1.9 < height and (not lowest or height < lowest) then
-                lowest = height; continue
+                lowest = height
+                continue
             end
         end
         local params = RaycastParams.new()
@@ -326,7 +552,8 @@ end
 
 local function accelerateAxis(value, direction, unitDirection, acceleration, interval)
     local target = direction * 16
-    local amount = acceleration * math.abs(if direction == 0 then unitDirection else direction) * interval
+    local factor = math.abs(if direction == 0 then (unitDirection or 0) else direction)
+    local amount = acceleration * factor * interval
     if target < value then return math.max(target, value - amount) end
     if value < target then return math.min(target, value + amount) end
     return target
@@ -346,18 +573,20 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
         local ok, netPing = pcall(function()
             return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
         end)
-        if ok and type(netPing) == "number" then ping = math.floor(netPing) end
+        if ok and type(netPing) == "number" then
+            ping = math.floor(netPing)
+        end
     end
 
     if not (interval > 0 and interval < math.huge) then return nil end
 
     local startedAt = os.clock()
     local position = root.Position
-    local velocity = root.Velocity
+    local velocity = root.AssemblyLinearVelocity
     local direction = humanoid.MoveDirection
     local destination = humanoid.WalkToPoint
     local handPosition = hand.Position
-    local rotation = CFrame.Angles(0, root.Orientation.Y * 0.017453292519943295, 0)
+    local rotation = CFrame.Angles(0, math.rad(root.Orientation.Y), 0)
     local horizontal = Vector3.new(1, 0, 1)
     local lowerOffset = Vector3.new(0, 2, 0)
     local upperOffset = Vector3.new(0, 1.5, 0)
@@ -367,11 +596,12 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
     local probes = { Instance.new("Part"), Instance.new("Part"), Instance.new("Part") }
     local shifts = { -lowerOffset, Vector3.new(0, 0, 0), upperOffset }
     for index, probe in ipairs(probes) do
-        probe.Name = "\n"
+        probe.Name = "RevertProbe_" .. index
         probe.Transparency = 1
+        probe.CanCollide = false
+        probe.Anchored = true
         probe.Size = Vector3.new(2, 2, 1)
         probe.CFrame = CFrame.new(position + shifts[index]) * rotation
-        probe.Anchored = true
         probe.Parent = Workspace
     end
 
@@ -379,20 +609,25 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
     params.FilterDescendantsInstances = { probes[1], probes[2], probes[3], character, localCharacter }
     params.FilterType = Enum.RaycastFilterType.Exclude
 
-    if direction == Vector3.new(0, 0, 0) and destination ~= Vector3.new(0, 0, 0) then
-        direction = CFrame.new(position * horizontal, destination * horizontal).LookVector
+    if direction == Vector3.zero and destination ~= Vector3.zero then
+        local flatPos = position * horizontal
+        local flatDest = destination * horizontal
+        if (flatDest - flatPos).Magnitude > 1e-4 then
+            direction = CFrame.lookAt(flatPos, flatDest).LookVector
+        end
     end
 
     local floor = Workspace.FallenPartsDestroyHeight
     local handHorizontal = Vector2.new(handPosition.X, handPosition.Z)
     local elapsed, acceleration, step = 0, 750, interval
-    local distance, elevation, previous
+    local distance, elevation, previous = 0, 0, position
 
     local function moveProbes(target)
         probes[1].Position = target - lowerOffset
         probes[2].Position = target
         probes[3].Position = target + upperOffset
     end
+
     local function contacts(probe)
         return getColliders(probe:GetTouchingParts(), character, localCharacter, probes)
     end
@@ -400,19 +635,25 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
     local function run()
         while true do
             local now = os.clock()
-            local lag = if predictLag then now - startedAt else 0
+            local lag = if predictLag then (now - startedAt) else 0
             local adjusted = position + offset
             distance = (Vector2.new(adjusted.X, adjusted.Z) - handHorizontal).Magnitude
-            elevation = math.atan((adjusted.Y - handPosition.Y) / distance)
+            elevation = math.atan2(adjusted.Y - handPosition.Y, math.max(distance, 1e-4))
 
-            local duration = ping / 1000 + lag
-            step = if duration - elapsed <= step then duration - elapsed else interval
+            local duration = (ping / 1000) + lag
+            step = if (duration - elapsed) <= step then (duration - elapsed) else interval
             previous = adjusted - offset
 
-            if duration <= elapsed or maximumTime <= elapsed or previous.Y <= floor then break end
+            if duration <= elapsed or maximumTime <= elapsed or previous.Y <= floor then
+                break
+            end
 
-            if destination ~= Vector3.new(0, 0, 0) then
-                direction = CFrame.new(root.Position * horizontal, destination * horizontal).LookVector
+            if destination ~= Vector3.zero then
+                local flatRoot = root.Position * horizontal
+                local flatDest = destination * horizontal
+                if (flatDest - flatRoot).Magnitude > 1e-4 then
+                    direction = CFrame.lookAt(flatRoot, flatDest).LookVector
+                end
             end
 
             local dx, dz = direction.X, direction.Z
@@ -422,9 +663,11 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
                 (velocity.Z * step + acceleration * dz * (step ^ 2) / 2) * horizontalMultiplier
             )
 
-            local nextX = accelerateAxis(velocity.X, dx, velocity.Unit.X, acceleration, step)
+            local velUnit = if velocity.Magnitude > 1e-4 then velocity.Unit else Vector3.zero
+            local nextX = accelerateAxis(velocity.X, dx, velUnit.X, acceleration, step)
             local afterX = Vector3.new(nextX, velocity.Y, velocity.Z)
-            local nextZ = accelerateAxis(afterX.Z, dz, afterX.Unit.Z, acceleration, step)
+            local afterUnit = if afterX.Magnitude > 1e-4 then afterX.Unit else Vector3.zero
+            local nextZ = accelerateAxis(afterX.Z, dz, afterUnit.Z, acceleration, step)
             velocity = Vector3.new(afterX.X, afterX.Y, nextZ) - Vector3.new(0, 196.2 * step, 0)
 
             local bottom = Workspace:Blockcast(
@@ -452,7 +695,8 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
                 if onTruss then
                     velocity = Vector3.new(0, 16, 0)
                 else
-                    local movement = CFrame.new(previous, position).LookVector.Unit
+                    local deltaMove = position - previous
+                    local movement = if deltaMove.Magnitude > 1e-4 then deltaMove.Unit else Vector3.zero
                     position += Vector3.new(-movement.X, 0, 0)
                     moveProbes(position)
                     if #contacts(probes[2]) > 0 then
@@ -483,31 +727,83 @@ local function simulateRevertPrediction(character, localCharacter, root, humanoi
             moveProbes(position)
             local upperParts, upperTruss = contacts(probes[3])
             if not upperTruss and #upperParts > 0 and -step <= velocity.Y then
-                local ceiling = getCeilingHeight(lowerParts, position, rotation, thinSize)
+                local ceiling = getCeilingHeight(upperParts, position, rotation, thinSize)
                 if ceiling then
                     position = Vector3.new(position.X, ceiling - 2, position.Z)
                     velocity *= Vector3.new(1, -1, 1)
                 end
             end
 
-            if #lowerParts == 0 and #upperParts == 0 then acceleration = 142 end
+            if #lowerParts == 0 and #upperParts == 0 then
+                acceleration = 142
+            end
 
             elapsed += step
         end
 
-        local result = previous + offset
-        return Vector3.new(result.X, distance * math.tan(elevation) + handPosition.Y, result.Z)
+        local res = previous + offset
+        return Vector3.new(res.X, distance * math.tan(elevation) + handPosition.Y, res.Z)
     end
 
     local ok, result = pcall(run)
-    for _, probe in ipairs(probes) do probe:Destroy() end
-    if not ok then error(result, 0) end
+    for _, probe in ipairs(probes) do
+        if probe then probe:Destroy() end
+    end
+    if not ok then
+        return nil
+    end
     return result
 end
 
+local function isPredictedPointVisible(originPos, predictedPos, targetCharacter, localCharacter)
+    if not RevertConfig.PredictionWallCheck then
+        return true
+    end
+    local delta = predictedPos - originPos
+    local dist = delta.Magnitude
+    if dist < 1e-4 then
+        return true
+    end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    local ignoreList = {}
+    if localCharacter then table.insert(ignoreList, localCharacter) end
+    if targetCharacter then table.insert(ignoreList, targetCharacter) end
+    for _, obj in ipairs(Workspace:GetChildren()) do
+        if obj.Name:sub(1, 12) == "RevertProbe_" then
+            table.insert(ignoreList, obj)
+        end
+    end
+    params.FilterDescendantsInstances = ignoreList
+
+    local currentOrigin = originPos
+    local remaining = dist
+    local dir = delta.Unit
+
+    while remaining > 1e-4 do
+        local hit = Workspace:Raycast(currentOrigin, dir * remaining, params)
+        if not hit or not hit.Instance then
+            return true
+        end
+        local part = hit.Instance
+        if (not part.CanCollide and part.Transparency >= 0.9) or part.Transparency == 1 then
+            table.insert(ignoreList, part)
+            params.FilterDescendantsInstances = ignoreList
+            local traveled = (hit.Position - currentOrigin).Magnitude + 0.05
+            currentOrigin = hit.Position + dir * 0.05
+            remaining -= traveled
+        else
+            return false, part
+        end
+    end
+
+    return true
+end
+
 local function getRevertPrediction(targetPlayer, skipWall)
-    local localPlayer = Players.LocalPlayer
-    local localCharacter = localPlayer and localPlayer.Character
+    local localCharacter = LP and LP.Character
     local character = targetPlayer and targetPlayer.Character
     if not character or not localCharacter then return nil end
 
@@ -519,91 +815,178 @@ local function getRevertPrediction(targetPlayer, skipWall)
     local prediction = simulateRevertPrediction(character, localCharacter, root, humanoid, hand)
     if not prediction then return nil end
 
-    if skipWall or not RevertConfig.PredictionWallCheck then return prediction end
+    if skipWall or not RevertConfig.PredictionWallCheck then
+        return prediction
+    end
 
-    local origin = hand.Position
-    local hit = Workspace:Raycast(origin, (root.Position - origin).Unit * 500)
-    if not hit or not hit.Instance then return nil end
-    local instance = hit.Instance
-    if instance == character or instance:IsDescendantOf(character) then return prediction end
+    if isPredictedPointVisible(hand.Position, prediction, character, localCharacter) then
+        return prediction
+    end
     return nil
 end
 
 -- ============================================================
--- FIREGUN
+-- FIREGUN + EQUIP/UNEQUIP COOLDOWN (0.5s)
 -- ============================================================
 local cachedGun, cachedShootEvent = nil, nil
 local function findShootRemote(gun)
-    if gun == cachedGun and cachedShootEvent and cachedShootEvent.Parent then return cachedShootEvent end
+    if gun == cachedGun and cachedShootEvent and cachedShootEvent.Parent then
+        return cachedShootEvent
+    end
     cachedGun, cachedShootEvent = gun, nil
     local direct = gun:FindFirstChild(STR_SHOOT)
-    if direct and direct:IsA("RemoteEvent") then cachedShootEvent = direct; return direct end
+    if direct and direct:IsA("RemoteEvent") then
+        cachedShootEvent = direct
+        return direct
+    end
     for _, d in ipairs(gun:GetDescendants()) do
-        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_SHOOT:lower()) then
-            cachedShootEvent = d; return d
+        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_SHOOT:lower(), 1, true) then
+            cachedShootEvent = d
+            return d
         end
     end
     return nil
 end
 
+local lastEquipUnequipTime = 0
+local lastEquipCdNotify = 0
+
+local function canToggleEquipState()
+    local now = os.clock()
+    local cd = CONFIG.EquipUnequipCooldown or 0.5
+    if now - lastEquipUnequipTime < cd then
+        if now - lastEquipCdNotify > 1.0 then
+            lastEquipCdNotify = now
+            showNotification("Equip Cooldown", string.format("Жди %.2f сек (Equip/Unequip CD)", cd - (now - lastEquipUnequipTime)), 1.5)
+        end
+        return false
+    end
+    return true
+end
+
+local function setGunEquipped(gun, myChar, equip)
+    if not gun then return false end
+    local isEquipped = (gun.Parent == myChar)
+    if equip then
+        if isEquipped then return true end
+        if not canToggleEquipState() then return false end
+        gun.Parent = myChar
+        lastEquipUnequipTime = os.clock()
+        return true
+    else
+        if not isEquipped then return true end
+        if not canToggleEquipState() then return false end
+        if LP.Backpack then
+            gun.Parent = LP.Backpack
+            lastEquipUnequipTime = os.clock()
+        end
+        return true
+    end
+end
+
 local shotTimestamps = {}
+local lastWallNotify = 0
+
+local function notifyWallBlocked(targetPlayer, blockerPart)
+    local now = os.clock()
+    if now - lastWallNotify < CONFIG.WallCheckNotifyCd then return end
+    lastWallNotify = now
+    local nameStr = targetPlayer and targetPlayer.DisplayName or "цель"
+    local wallInfo = blockerPart and (" [" .. blockerPart.Name .. "]") or ""
+    showNotification(
+        "WallCheck Blocked",
+        "Предикт закрыт стеной" .. wallInfo .. " (" .. nameStr .. ")",
+        2.2
+    )
+end
+
 local function firegun(targetPlayer)
     local myChar = LP.Character
     local targetChar = targetPlayer and targetPlayer.Character
     if not myChar or not targetChar then return false end
 
-    local gun = myChar:FindFirstChild(STR_GUN) or LP.Backpack:FindFirstChild(STR_GUN)
+    local gun = myChar:FindFirstChild(STR_GUN) or (LP.Backpack and LP.Backpack:FindFirstChild(STR_GUN))
     if not gun then return false end
 
     if CONFIG.MaxShotsPerSec > 0 then
-        local now = tick()
+        local now = os.clock()
         for i = #shotTimestamps, 1, -1 do
-            if now - shotTimestamps[i] > 1 then table.remove(shotTimestamps, i) else break end
+            if now - shotTimestamps[i] > 1 then
+                table.remove(shotTimestamps, i)
+            end
         end
         if #shotTimestamps >= CONFIG.MaxShotsPerSec then return false end
         table.insert(shotTimestamps, now)
     end
 
     local wasEq = (gun.Parent == myChar)
-    if not wasEq then gun.Parent = myChar end
+    if not wasEq then
+        if not setGunEquipped(gun, myChar, true) then
+            return false
+        end
+    end
 
     local shootEvent = findShootRemote(gun)
     if not shootEvent then
-        if not wasEq then gun.Parent = LP.Backpack end
+        if CONFIG.NoEquipShoot and not wasEq then
+            setGunEquipped(gun, myChar, false)
+        end
         return false
     end
 
-    local aimPos = getRevertPrediction(targetPlayer, false)
+    local aimPos = getRevertPrediction(targetPlayer, true)
     if not aimPos then
-        if not wasEq then gun.Parent = LP.Backpack end
+        if CONFIG.NoEquipShoot and not wasEq then
+            setGunEquipped(gun, myChar, false)
+        end
         return false
     end
 
     local myHRP = myChar:FindFirstChild(STR_HRP)
+    local hand = myChar:FindFirstChild(STR_RIGHTHAND) or myChar:FindFirstChild(STR_RIGHTARM)
     local originCF = myHRP and CFrame.new(myHRP.Position) or CFrame.new(myChar:GetPivot().Position)
+    local checkOrigin = (hand and hand.Position) or (myHRP and myHRP.Position) or originCF.Position
+
+    if RevertConfig.PredictionWallCheck then
+        local visible, blocker = isPredictedPointVisible(checkOrigin, aimPos, targetChar, myChar)
+        if not visible then
+            if CONFIG.NoEquipShoot and not wasEq then
+                setGunEquipped(gun, myChar, false)
+            end
+            notifyWallBlocked(targetPlayer, blocker)
+            return false
+        end
+    end
 
     local success = pcall(function()
         shootEvent:FireServer(originCF, CFrame.new(aimPos))
     end)
 
     if CONFIG.NoEquipShoot and not wasEq then
-        gun.Parent = LP.Backpack
+        setGunEquipped(gun, myChar, false)
     end
 
-    if success then pendingShots += 1 end
+    if success then
+        pendingShots += 1
+        playShotSound()
+    end
     return success
 end
 
 -- ============================================================
 -- UI
 -- ============================================================
+local playerGui = LP:WaitForChild("PlayerGui")
+if playerGui:FindFirstChild("ModernKillUI") then
+    playerGui.ModernKillUI:Destroy()
+end
+
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "ModernKillUI"
 screenGui.ResetOnSpawn = false
 screenGui.IgnoreGuiInset = true
 screenGui.DisplayOrder = 999
-if LP:WaitForChild("PlayerGui"):FindFirstChild("ModernKillUI") then LP.PlayerGui.ModernKillUI:Destroy() end
-screenGui.Parent = LP.PlayerGui
+screenGui.Parent = playerGui
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Size = UDim2.new(0, 90, 0, 90)
@@ -617,7 +1000,6 @@ button.Size = UDim2.new(1, 0, 1, 0)
 button.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 button.Text = ""
 button.Active = true
-button.Draggable = true
 button.Parent = mainFrame
 
 Instance.new("UICorner", button).CornerRadius = UDim.new(1, 0)
@@ -630,7 +1012,7 @@ gradient.Color = ColorSequence.new({
 gradient.Rotation = 45
 
 local stroke = Instance.new("UIStroke", button)
-stroke.Color = Color3.fromRGB(255, 100, 100)
+stroke.Color = ColorSequence.new and Color3.fromRGB(255, 100, 100) or Color3.fromRGB(255, 100, 100)
 stroke.Thickness = 3
 stroke.Transparency = 0.5
 
@@ -695,11 +1077,18 @@ end)
 local lastAttack = 0
 button.MouseButton1Click:Connect(function()
     local m = currentMurderer
-    if m == LP then showNotification("Ты сам мёрдер!", Color3.fromRGB(255, 200, 60)); return end
-    if not m then showNotification("Нет мёрдера!", Color3.fromRGB(150, 150, 150)); return end
+    if m == LP then
+        showNotification("Kill Menu", "Ты сам мёрдер!", 2)
+        return
+    end
+    if not m then
+        showNotification("Kill Menu", "Нет мёрдера!", 2)
+        return
+    end
 
-    if tick() - lastAttack < 0.1 then return end
-    lastAttack = tick()
+    local now = os.clock()
+    if now - lastAttack < 0.1 then return end
+    lastAttack = now
 
     task.spawn(function()
         RunService.RenderStepped:Wait()
@@ -708,7 +1097,6 @@ button.MouseButton1Click:Connect(function()
             if i < CONFIG.BurstCount then task.wait(0.01) end
         end
     end)
-    -- Killed обрабатывается автоматически через GunKill OnClientEvent
 end)
 
 -- ============================================================
@@ -726,13 +1114,15 @@ local function updateButtonInfo()
         statusDot.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
         return
     end
-    local d = m.DisplayName; if #d > 8 then d = d:sub(1, 7) .. "…" end
+    local d = m.DisplayName
+    if #d > 8 then d = d:sub(1, 7) .. "…" end
     nameLabel.Text = d
 
     local hum = m.Character and m.Character:FindFirstChildOfClass(STR_HUMANOID)
     if hum then
         local state = hum:GetState()
-        if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall
+        if state == Enum.HumanoidStateType.Jumping
+            or state == Enum.HumanoidStateType.Freefall
             or state == Enum.HumanoidStateType.FallingDown then
             statusDot.BackgroundColor3 = Color3.fromRGB(200, 50, 255)
         else
@@ -742,6 +1132,11 @@ local function updateButtonInfo()
 end
 
 updateButtonInfo()
-task.spawn(function() while true do task.wait(0.2); updateButtonInfo() end end)
+task.spawn(function()
+    while true do
+        task.wait(0.2)
+        updateButtonInfo()
+    end
+end)
 
-print("[Kill] v39 Loaded. Predict = Revert. Kill = GunKill.OnClientEvent.")
+print("[Kill] v39 Loaded. Predict = Revert + WallCheck. EquipCD = 0.5s. 10 Sound Presets + CustomShotMusic.")
