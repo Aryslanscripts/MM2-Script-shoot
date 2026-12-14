@@ -1,0 +1,747 @@
+--[[
+    KILL MENU — v39 (Revert Predict + GunKill Notify)
+    Predict mode: Revert (simulation-based physics + blockcast collision)
+    Kill detect: GunKill RemoteEvent.OnClientEvent
+]]
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+local HttpService       = game:GetService("HttpService")
+local TweenService      = game:GetService("TweenService")
+local Stats             = game:GetService("Stats")
+local Workspace         = game:GetService("Workspace")
+local LocalPlayer       = Players.LocalPlayer
+local LP                = LocalPlayer
+
+-- ============================================================
+-- TOKENIZE
+-- ============================================================
+local function tokenize(str)
+    local b64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    str = string.gsub(str, '[^'..b64..'=]', '')
+    return (str:gsub('.', function(x)
+        if (x == '=') then return '' end
+        local r, f = '', (b64:find(x) - 1)
+        for i = 6, 1, -1 do r = r .. (f % 2^i - f % 2^(i-1) > 0 and '1' or '0') end
+        return r
+    end):gsub('%d%d%d?%d?%d?%d?%d?%d?', function(x)
+        if (#x ~= 8) then return '' end
+        local c = 0
+        for i = 1, 8 do c = c + (x:sub(i, i) == '1' and 2^(8 - i) or 0) end
+        return string.char(c)
+    end))
+end
+
+local STR_GUN          = tokenize("R3Vu")                                -- Gun
+local STR_SHOOT        = tokenize("U2hvb3Q=")                            -- Shoot
+local STR_GUNKILL      = tokenize("R3VuS2lsbA==")                        -- GunKill
+local STR_KILL         = tokenize("S2lsbA==")                            -- Kill
+local STR_MURDERER     = tokenize("TXVyZGVyZXI=")                        -- Murderer
+local STR_HRP          = tokenize("SHVtYW5vaWRSb290UGFydA==")           -- HumanoidRootPart
+local STR_HUMANOID     = tokenize("SHVtYW5vaWQ=")                        -- Humanoid
+local STR_RIGHTHAND    = tokenize("UmlnaHRIYW5k")                        -- RightHand
+local STR_RIGHTARM     = tokenize("UmlnaHQgQXJt")                        -- Right Arm
+
+-- ============================================================
+-- КОНФИГ
+-- ============================================================
+local CONFIG = {
+    BurstCount        = 1,
+    MaxShotsPerSec    = 30,
+    NoEquipShoot      = true,
+}
+
+-- ============================================================
+-- FIREBASE
+-- ============================================================
+local FIREBASE_URL = "https://shoot-aryslanhub-best-predict-default-rtdb.europe-west1.firebasedatabase.app"
+local pendingShots, pendingKills = 0, 0
+task.spawn(function()
+    while true do
+        task.wait(10)
+        if pendingShots > 0 or pendingKills > 0 then
+            local shots, kills = pendingShots, pendingKills
+            pendingShots, pendingKills = 0, 0
+            pcall(function()
+                local get = HttpService:RequestAsync({Url = FIREBASE_URL .. "/.json", Method = "GET"})
+                local data = get.Success and get.Body ~= "null" and HttpService:JSONDecode(get.Body) or {}
+                HttpService:RequestAsync({
+                    Url = FIREBASE_URL .. "/.json", Method = "PUT",
+                    Headers = { ["Content-Type"] = "application/json" },
+                    Body = HttpService:JSONEncode({
+                        Shooted = (data.Shooted or 0) + shots,
+                        SuccessfullyKilled = (data.SuccessfullyKilled or 0) + kills
+                    })
+                })
+            end)
+        end
+    end
+end)
+
+-- ============================================================
+-- CURRENT ROUND / MURDERER
+-- ============================================================
+local CurrentRoundClient = nil
+pcall(function()
+    local node = ReplicatedStorage
+    for _, name in ipairs({ "Modules", "CurrentRoundClient" }) do
+        node = node:WaitForChild(name, 10)
+        if not node then error() end
+    end
+    CurrentRoundClient = require(node)
+end)
+
+local function getRole(plr)
+    local char = plr.Character
+    if char then
+        local r = char:GetAttribute("Role") or char:GetAttribute("role")
+        if r then return r end
+    end
+    return plr:GetAttribute("Role") or plr:GetAttribute("role")
+end
+
+local function getMurderer()
+    if CurrentRoundClient then
+        local ok, m = pcall(function()
+            local pd = CurrentRoundClient.PlayerData
+            if not pd or not next(pd) then return nil end
+            for name, data in pairs(pd) do
+                if data and data.Role == STR_MURDERER then return Players:FindFirstChild(name) end
+            end
+            return nil
+        end)
+        if ok and m then return m end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and getRole(p) == STR_MURDERER then return p end
+    end
+    return nil
+end
+
+local currentMurderer, lastMurdererCheck = nil, 0
+RunService.Heartbeat:Connect(function()
+    if tick() - lastMurdererCheck > 0.2 then
+        currentMurderer = getMurderer()
+        lastMurdererCheck = tick()
+    end
+end)
+
+-- ============================================================
+-- УВЕДОМЛЕНИЯ (нужны ДО hook GunKill)
+-- ============================================================
+local notifGui = Instance.new("ScreenGui", LP:WaitForChild("PlayerGui"))
+notifGui.Name, notifGui.ResetOnSpawn, notifGui.IgnoreGuiInset, notifGui.DisplayOrder =
+    "KillNotifGui", false, true, 1000
+
+local function showNotification(textStr, color)
+    local notif = Instance.new("Frame", notifGui)
+    notif.Size, notif.Position = UDim2.new(0, 220, 0, 44), UDim2.new(0.5, -110, 0, -60)
+    notif.BackgroundColor3, notif.BackgroundTransparency = Color3.fromRGB(20, 20, 20), 0.2
+    Instance.new("UICorner", notif).CornerRadius = UDim.new(0, 10)
+    local s = Instance.new("UIStroke", notif); s.Color, s.Thickness = color, 1.5
+    local text = Instance.new("TextLabel", notif)
+    text.Size, text.Position, text.BackgroundTransparency = UDim2.new(1, -20, 1, 0), UDim.new(0, 10), 1
+    text.Position = UDim2.new(0, 10, 0, 0)
+    text.Text, text.TextColor3, text.TextXAlignment = textStr, Color3.fromRGB(255, 255, 255), Enum.TextXAlignment.Center
+    text.Font, text.TextSize, text.TextWrapped = Enum.Font.GothamBold, 11, true
+    notif:TweenPosition(UDim2.new(0.5, -110, 0, 15), Enum.EasingDirection.Out, Enum.EasingStyle.Quad, 0.4, true)
+    task.delay(2.5, function()
+        if notif and notif.Parent then
+            notif:TweenPosition(UDim2.new(0.5, -110, 0, -60), Enum.EasingDirection.In, Enum.EasingStyle.Quad, 0.3, true)
+            task.wait(0.3); notif:Destroy()
+        end
+    end)
+end
+
+-- ============================================================
+-- GUNKILL HOOK  (kill detection через OnClientEvent)
+-- ============================================================
+local gunKillRemote, gunKillConn = nil, nil
+
+-- пытаемся вытащить игрока-жертву из аргументов события
+local function extractVictim(args)
+    for _, arg in ipairs(args) do
+        if typeof(arg) == "Instance" then
+            if arg:IsA("Player") then return arg end
+            if arg:IsA("Model") then
+                local plr = Players:GetPlayerFromCharacter(arg)
+                if plr then return plr end
+            end
+        elseif typeof(arg) == "table" then
+            local p = arg.Player or arg.player or arg.Target or arg.target or arg.Victim or arg.victim
+            if typeof(p) == "Instance" and p:IsA("Player") then return p end
+        end
+    end
+    return nil
+end
+
+local function hookGunKill(remote)
+    if gunKillRemote == remote and gunKillConn and gunKillConn.Connected then return end
+    if gunKillConn then pcall(function() gunKillConn:Disconnect() end) end
+    gunKillRemote = remote
+    gunKillConn = remote.OnClientEvent:Connect(function(...)
+        pendingKills += 1
+        local args = { ... }
+        local victim = extractVictim(args)
+
+        local displayName, isM
+        if victim then
+            displayName = victim.DisplayName
+            isM = (victim == currentMurderer)
+        elseif currentMurderer then
+            displayName = currentMurderer.DisplayName
+            isM = true
+        else
+            displayName = "target"
+            isM = false
+        end
+
+        showNotification(
+            isM and ("MURDERER KILLED: " .. displayName)
+                or ("Killed target " .. displayName),
+            isM and Color3.fromRGB(255, 60, 60) or Color3.fromRGB(60, 200, 90)
+        )
+    end)
+end
+
+-- ищем remote: сначала в нашей пушке (если она есть в backpack/character),
+-- затем в ReplicatedStorage (GunKill приоритет, потом Kill)
+local function findGunKillRemote()
+    local myChar = LP.Character
+    local gun = (myChar and myChar:FindFirstChild(STR_GUN))
+             or (LP.Backpack and LP.Backpack:FindFirstChild(STR_GUN))
+    if gun then
+        for _, d in ipairs(gun:GetDescendants()) do
+            if d:IsA("RemoteEvent") then
+                local n = d.Name:lower()
+                if n:find(STR_GUNKILL:lower()) then return d end
+            end
+        end
+        for _, d in ipairs(gun:GetDescendants()) do
+            if d:IsA("RemoteEvent") and d.Name:lower():find(STR_KILL:lower()) then
+                return d
+            end
+        end
+    end
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_GUNKILL:lower()) then
+            return d
+        end
+    end
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_KILL:lower()) then
+            return d
+        end
+    end
+    return nil
+end
+
+task.spawn(function()
+    while true do
+        local r = findGunKillRemote()
+        if r then hookGunKill(r) end
+        task.wait(1.5)
+    end
+end)
+
+-- ============================================================
+-- REVERT PREDICT
+-- ============================================================
+local RevertConfig = {
+    RevertSettings_PrioritizeYourPing = true,
+    RevertSettings_PredictJump = true,
+    RevertSettings_PredictLag = true,
+    PredictionWallCheck = false,
+
+    RevertSettings_MaxSimulationTime = 60,
+    RevertSettings_Ping = 90,
+    RevertSettings_PositionOffset = Vector3.new(0, 0, 0),
+    RevertSettings_PredictionInterval = 0.0125,
+    RevertSettings_PredictionHorizontalMultiplier = 1,
+    RevertSettings_PredictionVerticalMultiplier = 1,
+}
+
+local function getColliders(parts, character, localCharacter, probes)
+    local result, hasTruss = {}, nil
+    for _, part in ipairs(parts) do
+        if part == probes[1] or part == probes[2] or part == probes[3] then continue end
+        if part:IsDescendantOf(character) then continue end
+        if localCharacter and part:IsDescendantOf(localCharacter) then continue end
+        if not part.CanCollide then continue end
+        result[#result + 1] = part
+        if part.ClassName == "TrussPart" then hasTruss = true end
+    end
+    return result, hasTruss
+end
+
+local function isFlatBlock(part)
+    if part.ClassName ~= "Part" or part.Shape ~= Enum.PartType.Block then return false end
+    local o = part.Orientation
+    local x, z = math.abs(o.X), math.abs(o.Z)
+    return (x == 0 or x == 180) and (z == 0 or z == 180)
+end
+
+local function getGroundHeight(parts, position, rotation, thinSize)
+    local highest = nil
+    for _, part in ipairs(parts) do
+        if isFlatBlock(part) then
+            local height = part.Position.Y + part.Size.Y / 2
+            if height < position.Y - 1 and (not highest or highest < height) then
+                highest = height; continue
+            end
+        end
+        local params = RaycastParams.new()
+        params.FilterDescendantsInstances = { part }
+        params.FilterType = Enum.RaycastFilterType.Include
+        local origin = CFrame.new(position.X, position.Y - 1, position.Z) * rotation
+        local hit = Workspace:Blockcast(origin, thinSize, Vector3.new(0, -2, 0), params)
+        if hit and (not highest or highest < hit.Position.Y) then
+            highest = hit.Position.Y
+        end
+    end
+    return highest
+end
+
+local function getCeilingHeight(parts, position, rotation, thinSize)
+    local lowest = nil
+    for _, part in ipairs(parts) do
+        if isFlatBlock(part) then
+            local height = part.Position.Y - part.Size.Y / 2
+            if position.Y + 1.9 < height and (not lowest or height < lowest) then
+                lowest = height; continue
+            end
+        end
+        local params = RaycastParams.new()
+        params.FilterDescendantsInstances = { part }
+        params.FilterType = Enum.RaycastFilterType.Include
+        local origin = CFrame.new(position.X, position.Y - 2, position.Z) * rotation
+        local hit = Workspace:Blockcast(origin, thinSize, Vector3.new(0, 1, 0), params)
+        if hit and (not lowest or hit.Position.Y < lowest) then
+            lowest = hit.Position.Y
+        end
+    end
+    return lowest
+end
+
+local function accelerateAxis(value, direction, unitDirection, acceleration, interval)
+    local target = direction * 16
+    local amount = acceleration * math.abs(if direction == 0 then unitDirection else direction) * interval
+    if target < value then return math.max(target, value - amount) end
+    if value < target then return math.min(target, value + amount) end
+    return target
+end
+
+local function simulateRevertPrediction(character, localCharacter, root, humanoid, hand)
+    local predictJump = RevertConfig.RevertSettings_PredictJump
+    local maximumTime = RevertConfig.RevertSettings_MaxSimulationTime
+    local offset = RevertConfig.RevertSettings_PositionOffset
+    local predictLag = RevertConfig.RevertSettings_PredictLag
+    local interval = RevertConfig.RevertSettings_PredictionInterval
+    local horizontalMultiplier = RevertConfig.RevertSettings_PredictionHorizontalMultiplier
+    local verticalMultiplier = RevertConfig.RevertSettings_PredictionVerticalMultiplier
+
+    local ping = RevertConfig.RevertSettings_Ping
+    if RevertConfig.RevertSettings_PrioritizeYourPing then
+        local ok, netPing = pcall(function()
+            return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+        end)
+        if ok and type(netPing) == "number" then ping = math.floor(netPing) end
+    end
+
+    if not (interval > 0 and interval < math.huge) then return nil end
+
+    local startedAt = os.clock()
+    local position = root.Position
+    local velocity = root.Velocity
+    local direction = humanoid.MoveDirection
+    local destination = humanoid.WalkToPoint
+    local handPosition = hand.Position
+    local rotation = CFrame.Angles(0, root.Orientation.Y * 0.017453292519943295, 0)
+    local horizontal = Vector3.new(1, 0, 1)
+    local lowerOffset = Vector3.new(0, 2, 0)
+    local upperOffset = Vector3.new(0, 1.5, 0)
+    local castOffset = Vector3.new(0, 1.001, 0)
+    local thinSize = Vector3.new(2, 0.002, 1)
+
+    local probes = { Instance.new("Part"), Instance.new("Part"), Instance.new("Part") }
+    local shifts = { -lowerOffset, Vector3.new(0, 0, 0), upperOffset }
+    for index, probe in ipairs(probes) do
+        probe.Name = "\n"
+        probe.Transparency = 1
+        probe.Size = Vector3.new(2, 2, 1)
+        probe.CFrame = CFrame.new(position + shifts[index]) * rotation
+        probe.Anchored = true
+        probe.Parent = Workspace
+    end
+
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = { probes[1], probes[2], probes[3], character, localCharacter }
+    params.FilterType = Enum.RaycastFilterType.Exclude
+
+    if direction == Vector3.new(0, 0, 0) and destination ~= Vector3.new(0, 0, 0) then
+        direction = CFrame.new(position * horizontal, destination * horizontal).LookVector
+    end
+
+    local floor = Workspace.FallenPartsDestroyHeight
+    local handHorizontal = Vector2.new(handPosition.X, handPosition.Z)
+    local elapsed, acceleration, step = 0, 750, interval
+    local distance, elevation, previous
+
+    local function moveProbes(target)
+        probes[1].Position = target - lowerOffset
+        probes[2].Position = target
+        probes[3].Position = target + upperOffset
+    end
+    local function contacts(probe)
+        return getColliders(probe:GetTouchingParts(), character, localCharacter, probes)
+    end
+
+    local function run()
+        while true do
+            local now = os.clock()
+            local lag = if predictLag then now - startedAt else 0
+            local adjusted = position + offset
+            distance = (Vector2.new(adjusted.X, adjusted.Z) - handHorizontal).Magnitude
+            elevation = math.atan((adjusted.Y - handPosition.Y) / distance)
+
+            local duration = ping / 1000 + lag
+            step = if duration - elapsed <= step then duration - elapsed else interval
+            previous = adjusted - offset
+
+            if duration <= elapsed or maximumTime <= elapsed or previous.Y <= floor then break end
+
+            if destination ~= Vector3.new(0, 0, 0) then
+                direction = CFrame.new(root.Position * horizontal, destination * horizontal).LookVector
+            end
+
+            local dx, dz = direction.X, direction.Z
+            position = previous + Vector3.new(
+                (velocity.X * step + acceleration * dx * (step ^ 2) / 2) * horizontalMultiplier,
+                (velocity.Y * step - 196.2 * (step ^ 2) / 2) * verticalMultiplier,
+                (velocity.Z * step + acceleration * dz * (step ^ 2) / 2) * horizontalMultiplier
+            )
+
+            local nextX = accelerateAxis(velocity.X, dx, velocity.Unit.X, acceleration, step)
+            local afterX = Vector3.new(nextX, velocity.Y, velocity.Z)
+            local nextZ = accelerateAxis(afterX.Z, dz, afterX.Unit.Z, acceleration, step)
+            velocity = Vector3.new(afterX.X, afterX.Y, nextZ) - Vector3.new(0, 196.2 * step, 0)
+
+            local bottom = Workspace:Blockcast(
+                CFrame.new(previous - castOffset) * rotation,
+                thinSize,
+                (previous - castOffset) - (position - castOffset),
+                params
+            )
+            local top = Workspace:Blockcast(
+                CFrame.new(previous + castOffset) * rotation,
+                thinSize,
+                (previous + castOffset) - (position + castOffset),
+                params
+            )
+
+            if bottom and bottom.Position.Y <= previous.Y then
+                position = Vector3.new(position.X, bottom.Position.Y + 3, position.Z)
+            elseif top and previous.Y <= top.Position.Y then
+                position = Vector3.new(position.X, top.Position.Y - 2, position.Z)
+            end
+
+            moveProbes(position)
+            local middleParts, onTruss = contacts(probes[2])
+            if #middleParts > 0 then
+                if onTruss then
+                    velocity = Vector3.new(0, 16, 0)
+                else
+                    local movement = CFrame.new(previous, position).LookVector.Unit
+                    position += Vector3.new(-movement.X, 0, 0)
+                    moveProbes(position)
+                    if #contacts(probes[2]) > 0 then
+                        position += Vector3.new(movement.X, 0, -movement.Z)
+                        moveProbes(position)
+                        if #contacts(probes[2]) > 0 then
+                            position = previous
+                        end
+                    end
+                end
+            end
+
+            moveProbes(position)
+            local lowerParts, lowerTruss = contacts(probes[1])
+            if not lowerTruss and #lowerParts > 0 and velocity.Y <= step then
+                local ground = getGroundHeight(lowerParts, position, rotation, thinSize)
+                acceleration = 142
+                if ground then
+                    position = Vector3.new(position.X, ground + 3, position.Z)
+                    velocity *= horizontal
+                    acceleration = 750
+                    if predictJump and humanoid.Jump then
+                        velocity = Vector3.new(velocity.X, 50, velocity.Z)
+                    end
+                end
+            end
+
+            moveProbes(position)
+            local upperParts, upperTruss = contacts(probes[3])
+            if not upperTruss and #upperParts > 0 and -step <= velocity.Y then
+                local ceiling = getCeilingHeight(lowerParts, position, rotation, thinSize)
+                if ceiling then
+                    position = Vector3.new(position.X, ceiling - 2, position.Z)
+                    velocity *= Vector3.new(1, -1, 1)
+                end
+            end
+
+            if #lowerParts == 0 and #upperParts == 0 then acceleration = 142 end
+
+            elapsed += step
+        end
+
+        local result = previous + offset
+        return Vector3.new(result.X, distance * math.tan(elevation) + handPosition.Y, result.Z)
+    end
+
+    local ok, result = pcall(run)
+    for _, probe in ipairs(probes) do probe:Destroy() end
+    if not ok then error(result, 0) end
+    return result
+end
+
+local function getRevertPrediction(targetPlayer, skipWall)
+    local localPlayer = Players.LocalPlayer
+    local localCharacter = localPlayer and localPlayer.Character
+    local character = targetPlayer and targetPlayer.Character
+    if not character or not localCharacter then return nil end
+
+    local root = character:FindFirstChild(STR_HRP)
+    local humanoid = character:FindFirstChildOfClass(STR_HUMANOID)
+    local hand = localCharacter:FindFirstChild(STR_RIGHTHAND) or localCharacter:FindFirstChild(STR_RIGHTARM)
+    if not root or not humanoid or not hand then return nil end
+
+    local prediction = simulateRevertPrediction(character, localCharacter, root, humanoid, hand)
+    if not prediction then return nil end
+
+    if skipWall or not RevertConfig.PredictionWallCheck then return prediction end
+
+    local origin = hand.Position
+    local hit = Workspace:Raycast(origin, (root.Position - origin).Unit * 500)
+    if not hit or not hit.Instance then return nil end
+    local instance = hit.Instance
+    if instance == character or instance:IsDescendantOf(character) then return prediction end
+    return nil
+end
+
+-- ============================================================
+-- FIREGUN
+-- ============================================================
+local cachedGun, cachedShootEvent = nil, nil
+local function findShootRemote(gun)
+    if gun == cachedGun and cachedShootEvent and cachedShootEvent.Parent then return cachedShootEvent end
+    cachedGun, cachedShootEvent = gun, nil
+    local direct = gun:FindFirstChild(STR_SHOOT)
+    if direct and direct:IsA("RemoteEvent") then cachedShootEvent = direct; return direct end
+    for _, d in ipairs(gun:GetDescendants()) do
+        if d:IsA("RemoteEvent") and d.Name:lower():find(STR_SHOOT:lower()) then
+            cachedShootEvent = d; return d
+        end
+    end
+    return nil
+end
+
+local shotTimestamps = {}
+local function firegun(targetPlayer)
+    local myChar = LP.Character
+    local targetChar = targetPlayer and targetPlayer.Character
+    if not myChar or not targetChar then return false end
+
+    local gun = myChar:FindFirstChild(STR_GUN) or LP.Backpack:FindFirstChild(STR_GUN)
+    if not gun then return false end
+
+    if CONFIG.MaxShotsPerSec > 0 then
+        local now = tick()
+        for i = #shotTimestamps, 1, -1 do
+            if now - shotTimestamps[i] > 1 then table.remove(shotTimestamps, i) else break end
+        end
+        if #shotTimestamps >= CONFIG.MaxShotsPerSec then return false end
+        table.insert(shotTimestamps, now)
+    end
+
+    local wasEq = (gun.Parent == myChar)
+    if not wasEq then gun.Parent = myChar end
+
+    local shootEvent = findShootRemote(gun)
+    if not shootEvent then
+        if not wasEq then gun.Parent = LP.Backpack end
+        return false
+    end
+
+    local aimPos = getRevertPrediction(targetPlayer, false)
+    if not aimPos then
+        if not wasEq then gun.Parent = LP.Backpack end
+        return false
+    end
+
+    local myHRP = myChar:FindFirstChild(STR_HRP)
+    local originCF = myHRP and CFrame.new(myHRP.Position) or CFrame.new(myChar:GetPivot().Position)
+
+    local success = pcall(function()
+        shootEvent:FireServer(originCF, CFrame.new(aimPos))
+    end)
+
+    if CONFIG.NoEquipShoot and not wasEq then
+        gun.Parent = LP.Backpack
+    end
+
+    if success then pendingShots += 1 end
+    return success
+end
+
+-- ============================================================
+-- UI
+-- ============================================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "ModernKillUI"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 999
+if LP:WaitForChild("PlayerGui"):FindFirstChild("ModernKillUI") then LP.PlayerGui.ModernKillUI:Destroy() end
+screenGui.Parent = LP.PlayerGui
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Size = UDim2.new(0, 90, 0, 90)
+mainFrame.Position = UDim2.new(1, -120, 0.5, -45)
+mainFrame.BackgroundTransparency = 1
+mainFrame.Parent = screenGui
+
+local button = Instance.new("TextButton")
+button.Name = "KillButton"
+button.Size = UDim2.new(1, 0, 1, 0)
+button.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+button.Text = ""
+button.Active = true
+button.Draggable = true
+button.Parent = mainFrame
+
+Instance.new("UICorner", button).CornerRadius = UDim.new(1, 0)
+
+local gradient = Instance.new("UIGradient", button)
+gradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 50, 50)),
+    ColorSequenceKeypoint.new(1.00, Color3.fromRGB(120, 0, 0))
+})
+gradient.Rotation = 45
+
+local stroke = Instance.new("UIStroke", button)
+stroke.Color = Color3.fromRGB(255, 100, 100)
+stroke.Thickness = 3
+stroke.Transparency = 0.5
+
+local shadow = Instance.new("ImageLabel", button)
+shadow.Size = UDim2.new(1, 10, 1, 10)
+shadow.Position = UDim2.new(0, -5, 0, -5)
+shadow.BackgroundTransparency = 1
+shadow.Image = "rbxassetid://1316045217"
+shadow.ImageColor3 = Color3.fromRGB(255, 0, 0)
+shadow.ImageTransparency = 0.7
+shadow.ZIndex = 0
+
+local killLabel = Instance.new("TextLabel", button)
+killLabel.Size = UDim2.new(1, 0, 0, 30)
+killLabel.Position = UDim2.new(0, 0, 0.3, 0)
+killLabel.BackgroundTransparency = 1
+killLabel.Text = "KILL"
+killLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+killLabel.Font = Enum.Font.GothamBlack
+killLabel.TextSize = 24
+killLabel.ZIndex = 2
+
+local nameLabel = Instance.new("TextLabel", button)
+nameLabel.Size = UDim2.new(1, -10, 0, 14)
+nameLabel.Position = UDim2.new(0, 5, 0.65, 0)
+nameLabel.BackgroundTransparency = 1
+nameLabel.Text = "—"
+nameLabel.TextColor3 = Color3.fromRGB(255, 200, 200)
+nameLabel.Font = Enum.Font.GothamBold
+nameLabel.TextSize = 10
+nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+nameLabel.ZIndex = 2
+
+local statusDot = Instance.new("Frame", button)
+statusDot.Size = UDim2.new(0, 12, 0, 12)
+statusDot.Position = UDim2.new(1, -18, 0, 6)
+statusDot.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
+statusDot.ZIndex = 3
+Instance.new("UICorner", statusDot).CornerRadius = UDim.new(1, 0)
+local dotStroke = Instance.new("UIStroke", statusDot)
+dotStroke.Color = Color3.fromRGB(0, 0, 0)
+dotStroke.Thickness = 2
+
+local isClicking = false
+button.MouseButton1Down:Connect(function()
+    if isClicking then return end
+    isClicking = true
+    TweenService:Create(button, TweenInfo.new(0.1, Enum.EasingStyle.Quad), {Size = UDim2.new(0.9, 0, 0.9, 0)}):Play()
+    TweenService:Create(stroke, TweenInfo.new(0.1), {Transparency = 0}):Play()
+end)
+
+button.MouseButton1Up:Connect(function()
+    if not isClicking then return end
+    isClicking = false
+    TweenService:Create(button, TweenInfo.new(0.1, Enum.EasingStyle.Back), {Size = UDim2.new(1, 0, 1, 0)}):Play()
+    TweenService:Create(stroke, TweenInfo.new(0.1), {Transparency = 0.5}):Play()
+end)
+
+-- ============================================================
+-- CLICK
+-- ============================================================
+local lastAttack = 0
+button.MouseButton1Click:Connect(function()
+    local m = currentMurderer
+    if m == LP then showNotification("Ты сам мёрдер!", Color3.fromRGB(255, 200, 60)); return end
+    if not m then showNotification("Нет мёрдера!", Color3.fromRGB(150, 150, 150)); return end
+
+    if tick() - lastAttack < 0.1 then return end
+    lastAttack = tick()
+
+    task.spawn(function()
+        RunService.RenderStepped:Wait()
+        for i = 1, CONFIG.BurstCount do
+            firegun(m)
+            if i < CONFIG.BurstCount then task.wait(0.01) end
+        end
+    end)
+    -- Killed обрабатывается автоматически через GunKill OnClientEvent
+end)
+
+-- ============================================================
+-- BUTTON INFO
+-- ============================================================
+local function updateButtonInfo()
+    local m = currentMurderer
+    if m == LP then
+        nameLabel.Text = "МЁРДЕР"
+        statusDot.BackgroundColor3 = Color3.fromRGB(255, 200, 60)
+        return
+    end
+    if not m then
+        nameLabel.Text = "WAITING"
+        statusDot.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
+        return
+    end
+    local d = m.DisplayName; if #d > 8 then d = d:sub(1, 7) .. "…" end
+    nameLabel.Text = d
+
+    local hum = m.Character and m.Character:FindFirstChildOfClass(STR_HUMANOID)
+    if hum then
+        local state = hum:GetState()
+        if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall
+            or state == Enum.HumanoidStateType.FallingDown then
+            statusDot.BackgroundColor3 = Color3.fromRGB(200, 50, 255)
+        else
+            statusDot.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+        end
+    end
+end
+
+updateButtonInfo()
+task.spawn(function() while true do task.wait(0.2); updateButtonInfo() end end)
+
+print("[Kill] v39 Loaded. Predict = Revert. Kill = GunKill.OnClientEvent.")
