@@ -100,7 +100,7 @@ Instance.new("UICorner", loadOld).CornerRadius = UDim.new(0, 10)
 
 loadOld.MouseButton1Click:Connect(function()
     -- Здесь подключи код старой версии
-
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Aryslanscripts/MM2-Script-shoot/main/old"))()
 end)
 
 ok.Position = UDim2.fromOffset(20, 158)
