@@ -1,3 +1,365 @@
-local lp = game:GetService("Players")
-local lpeska = lp.LocalPlayer
-lpeska:Kick("bro beta")
+-- // Services
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- // Settings
+local Config = {
+	ArgOrder = "HandThenTarget",      -- "HandThenTarget" -> (handCF, targetCF) | "TargetThenHand" -> (targetCF, handCF)
+	TargetLookAtHand = false,         -- true -> targetCF смотрит в сторону руки, false -> CFrame.new(targetPos)
+	TargetPart = "HumanoidRootPart",  -- "HumanoidRootPart" или "Head"
+	EquipGunIfInBackpack = true,
+
+	-- // Предикты через Heartbeat
+	UseMoveDirPredict = true,
+	UseJumpPredict = true,
+	InstantMoveDir = true,
+	ZigzagSnapBoost = 1.15,
+
+	BaseLeadTime = 0.06,
+	PingMultiplier = 1.0,
+	MoveScale = 1.0,
+	JumpScale = 1.0,
+	MaxPredictOffset = 14,
+
+	-- // NEW: защита от промахов в упор
+	CloseRangeNoPredict = 8,           -- если цель ближе этого (studs) — предикт отключается
+	MaxPredictFractionOfDist = 0.5,    -- смещение не может быть больше 50% дистанции до цели
+	MinValidAimDistance = 2            -- если предсказ. точка ближе этого к руке — берём реальную позицию
+}
+
+local prevHorizDirByUser = {}
+local latestShotState = {
+	handPos = nil,
+	targetPos = nil,
+	updatedAt = 0
+}
+
+-- // Helper: получить пинг в секундах
+local function getPingSeconds()
+	if Config.PingMultiplier <= 0 then return 0 end
+	local ok, pingMs = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	if ok and type(pingMs) == "number" and pingMs > 0 then
+		return (pingMs / 1000) * 0.5 * Config.PingMultiplier
+	end
+	return 0
+end
+
+-- // Helper: получить часть персонажа
+local function getCharacterPart(character, preferredPartName)
+	if not character then return nil end
+	local part = character:FindFirstChild(preferredPartName or "HumanoidRootPart")
+		or character:FindFirstChild("HumanoidRootPart")
+		or character:FindFirstChild("Head")
+	if part and part:IsA("BasePart") then
+		return part
+	end
+	return nil
+end
+
+-- // Helper: позиция моей руки (поднято выше — нужно для getPredictedPosition)
+local function getMyHandPosition()
+	local char = LocalPlayer.Character
+	if not char then return nil end
+
+	local hand = char:FindFirstChild("RightHand")
+		or char:FindFirstChild("Right Arm")
+		or char:FindFirstChild("LeftHand")
+		or char:FindFirstChild("Left Arm")
+		or char:FindFirstChild("HumanoidRootPart")
+
+	if hand and hand:IsA("BasePart") then
+		return hand.Position
+	end
+
+	local root = getCharacterPart(char, "HumanoidRootPart")
+	return root and root.Position or nil
+end
+
+-- // Helper: мгновенный горизонтальный вектор (без сглаживания)
+local function getInstantHorizVelocity(player, character, part, hum)
+	local moveDir = hum and hum.MoveDirection or Vector3.zero
+	local speed = (hum and hum.WalkSpeed > 0) and hum.WalkSpeed or 16
+	local rawVel = part.AssemblyLinearVelocity
+	local horizVel = Vector3.new(rawVel.X, 0, rawVel.Z)
+
+	local instantDir = Vector3.zero
+	local instantSpeed = 0
+
+	if moveDir.Magnitude > 0.05 then
+		local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
+		if flatMove.Magnitude > 0.01 then
+			instantDir = flatMove.Unit
+			instantSpeed = math.max(horizVel.Magnitude, speed)
+		end
+	elseif horizVel.Magnitude > 0.15 then
+		instantDir = horizVel.Unit
+		instantSpeed = horizVel.Magnitude
+	end
+
+	local uid = player and player.UserId or character:GetDebugId()
+	local lastDir = prevHorizDirByUser[uid]
+	local isZigzagFlip = false
+
+	if Config.InstantMoveDir and lastDir and instantDir.Magnitude > 0.01 then
+		if lastDir:Dot(instantDir) < 0 then
+			isZigzagFlip = true
+		end
+	end
+
+	if instantDir.Magnitude > 0.01 then
+		prevHorizDirByUser[uid] = instantDir
+	else
+		prevHorizDirByUser[uid] = nil
+		return Vector3.zero, false
+	end
+
+	return instantDir * instantSpeed, isZigzagFlip
+end
+
+-- // Helper: позиция с MoveDir и Jump предиктом + защитой от близких дистанций
+local function getPredictedPosition(player, character, preferredPartName)
+	local part = getCharacterPart(character, preferredPartName)
+	if not part then return nil end
+
+	local basePos = part.Position
+	local hum = character:FindFirstChildOfClass("Humanoid")
+	local vel = part.AssemblyLinearVelocity
+
+	-- // NEW: дистанция от руки до цели
+	local myHandPos = getMyHandPosition()
+	local distToMe = myHandPos and (basePos - myHandPos).Magnitude or math.huge
+
+	-- // NEW: в упор предикт не применяем — стреляем прямо в текущую позицию
+	if distToMe < Config.CloseRangeNoPredict then
+		return basePos
+	end
+
+	local leadTime = Config.BaseLeadTime + getPingSeconds()
+	local totalOffset = Vector3.zero
+
+	-- 1) MoveDir Predict
+	if Config.UseMoveDirPredict then
+		local horizVec, isZigzagFlip = getInstantHorizVelocity(player, character, part, hum)
+		local snapMult = (Config.InstantMoveDir and isZigzagFlip) and Config.ZigzagSnapBoost or 1.0
+		totalOffset += horizVec * leadTime * Config.MoveScale * snapMult
+	end
+
+	-- 2) Jump Predict (только вверх при прыжке)
+	if Config.UseJumpPredict then
+		local state = hum and hum:GetState()
+		local vy = vel.Y
+		if vy > 1.5 and state ~= Enum.HumanoidStateType.Freefall then
+			local g = Workspace.Gravity > 0 and Workspace.Gravity or 196.2
+			local jumpOffsetY = math.max(0, (vy * leadTime) - (0.5 * g * (leadTime ^ 2)))
+
+			if state == Enum.HumanoidStateType.Jumping then
+				jumpOffsetY += (hum.JumpPower > 0 and hum.JumpPower or 50) * 0.04
+			end
+
+			totalOffset += Vector3.new(0, jumpOffsetY * Config.JumpScale, 0)
+		end
+	end
+
+	-- // NEW: ограничение смещения — не больше абсолютного лимита
+	-- //      И не больше доли дистанции до цели (чтобы прицел не улетел за спину)
+	local softMax = math.min(Config.MaxPredictOffset, distToMe * Config.MaxPredictFractionOfDist)
+	if totalOffset.Magnitude > softMax then
+		totalOffset = totalOffset.Unit * softMax
+	end
+
+	return basePos + totalOffset
+end
+
+-- // Helper: найти мардера
+local function findMurderer()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			local char = plr.Character
+			local hasKnife = plr:FindFirstChildOfClass("Backpack") and plr.Backpack:FindFirstChild("Knife") ~= nil
+			local equippedKnife = char:FindFirstChild("Knife") ~= nil
+			local roleVal = plr:FindFirstChild("Role") or char:FindFirstChild("Role")
+			local isMurdererRole = roleVal and tostring(roleVal.Value):lower():find("murd") ~= nil
+			local attrRole = plr:GetAttribute("Role") or char:GetAttribute("Role")
+			local isMurdererAttr = attrRole and tostring(attrRole):lower():find("murd") ~= nil
+
+			if hasKnife or equippedKnife or isMurdererRole or isMurdererAttr then
+				return plr
+			end
+		end
+	end
+
+	local myChar = LocalPlayer.Character
+	local myPart = getCharacterPart(myChar, "HumanoidRootPart")
+	if not myPart then return nil end
+
+	local nearest, bestDist = nil, math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+			local part = getCharacterPart(plr.Character, Config.TargetPart)
+			if hum and hum.Health > 0 and part then
+				local d = (part.Position - myPart.Position).Magnitude
+				if d < bestDist then
+					bestDist = d
+					nearest = plr
+				end
+			end
+		end
+	end
+	return nearest
+end
+
+-- // Обновление предсказанных координат каждый Heartbeat
+local function updatePredictHeartbeat()
+	local handPos = getMyHandPosition()
+	local murd = findMurderer()
+	local targetPos = murd and murd.Character and getPredictedPosition(murd, murd.Character, Config.TargetPart)
+
+	latestShotState.handPos = handPos
+	latestShotState.targetPos = targetPos
+	latestShotState.updatedAt = os.clock()
+end
+
+RunService.Heartbeat:Connect(updatePredictHeartbeat)
+
+-- // Helper: собрать CFrame аргументы (cf1, cf2) из актуального состояния Heartbeat
+local function buildShootArgs()
+	local handPos = latestShotState.handPos or getMyHandPosition()
+	local targetPos = latestShotState.targetPos
+	local murd = nil
+
+	if not targetPos then
+		murd = findMurderer()
+		targetPos = murd and murd.Character and getPredictedPosition(murd, murd.Character, Config.TargetPart)
+	end
+
+	if not handPos or not targetPos then
+		return nil, nil
+	end
+
+	-- // NEW: санити-чек — если предсказанная точка улетела слишком близко к руке
+	-- //      или вообще «за спину» (в упор), берём реальную позицию цели без предикта
+	local distPredicted = (targetPos - handPos).Magnitude
+
+	if distPredicted < Config.MinValidAimDistance then
+		if not murd then murd = findMurderer() end
+		local realPart = murd and murd.Character
+			and getCharacterPart(murd.Character, Config.TargetPart)
+		if realPart then
+			targetPos = realPart.Position
+			distPredicted = (targetPos - handPos).Magnitude
+		end
+	end
+
+	-- // NEW: если предсказ. точка всё ещё «за спиной» — берём реальную
+	-- //      (проверяем, что она в положительной полусфере от руки относительно реальной цели)
+	if murd and murd.Character then
+		local realPart = getCharacterPart(murd.Character, Config.TargetPart)
+		if realPart then
+			local realDir = (realPart.Position - handPos)
+			local predDir = (targetPos - handPos)
+			if realDir.Magnitude > 0.1 and predDir.Magnitude > 0.1 then
+				if realDir.Unit:Dot(predDir.Unit) < 0.2 then
+					-- прицел развернулся более чем на ~78° — предикт явно сломался
+					targetPos = realPart.Position
+				end
+			end
+		end
+	end
+
+	local handCF = (targetPos - handPos).Magnitude > 1e-4
+		and CFrame.lookAt(handPos, targetPos)
+		or CFrame.new(handPos)
+
+	local targetCF = Config.TargetLookAtHand and (handPos - targetPos).Magnitude > 1e-4
+		and CFrame.lookAt(targetPos, handPos)
+		or CFrame.new(targetPos)
+
+	if Config.ArgOrder == "TargetThenHand" then
+		return targetCF, handCF
+	end
+	return handCF, targetCF
+end
+
+-- // Мгновенный FireServer по Gun.Shoot без задержек
+local function triggerShoot()
+	local cf1, cf2 = buildShootArgs()
+	if not cf1 or not cf2 then
+		warn("[Shoot] Не найдена рука или цель (мардер).")
+		return false
+	end
+
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local char = LocalPlayer.Character
+	local gun = (char and char:FindFirstChild("Gun")) or (backpack and backpack:FindFirstChild("Gun"))
+
+	if not gun then
+		warn("[Shoot] Gun не найден.")
+		return false
+	end
+
+	if Config.EquipGunIfInBackpack and gun.Parent == backpack and char then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum:EquipTool(gun)
+		end
+	end
+
+	local shootRemote = gun:FindFirstChild("Shoot")
+	if not shootRemote or not shootRemote:IsA("RemoteEvent") then
+		warn("[Shoot] Gun.Shoot (RemoteEvent) не найден.")
+		return false
+	end
+
+	shootRemote:FireServer(cf1, cf2)
+	return true
+end
+
+-- // UI: кнопка "Shoot"
+local function createShootUI()
+	local parentGui = (gethui and gethui()) or CoreGui or LocalPlayer:WaitForChild("PlayerGui")
+	local existing = parentGui:FindFirstChild("AryslanShootGui")
+	if existing then existing:Destroy() end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AryslanShootGui"
+	gui.ResetOnSpawn = false
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = parentGui
+
+	local btn = Instance.new("TextButton")
+	btn.Name = "Shoot"
+	btn.Size = UDim2.new(0, 140, 0, 48)
+	btn.Position = UDim2.new(0.5, -70, 0.8, 0)
+	btn.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 18
+	btn.Text = "Shoot"
+	btn.AutoButtonColor = true
+	btn.Active = true
+	btn.Draggable = true
+	btn.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(220, 60, 80)
+	stroke.Thickness = 1.5
+	stroke.Parent = btn
+
+	btn.MouseButton1Click:Connect(function()
+		triggerShoot()
+	end)
+end
+
+createShootUI()
